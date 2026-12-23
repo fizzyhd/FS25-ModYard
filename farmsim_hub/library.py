@@ -6,7 +6,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Pango
 
-from .core import APP_ID, steam_libraries
+from .core import APP_ID, steam_libraries, version_number
 from .pictures import scaled
 
 
@@ -49,6 +49,18 @@ button.favourite-toggle:checked { background: #4b9d19; color: white; }
 .nav-caption { color: #87927d; font-size: 10px; font-weight: bold; padding: 12px 12px 6px; }
 .nav-count { border-radius: 10px; background: #28491b; color: #c7edaa; font-size: 10px; font-weight: bold; padding: 2px 6px; }
 .sidebar-brand { font-size: 16px; font-weight: bold; color: #eef2e8; }
+button.version-picker { padding: 6px 8px; }
+.version-picker-version { font-weight: bold; font-size: 11px; color: #e7e9e3; }
+.version-picker-folder { font-size: 10px; color: #aab59f; }
+popover.mod-version-popover { background: #172011; color: #e3e8dc; border: 1px solid #405333; border-radius: 10px; }
+.version-picker-title { font-size: 14px; font-weight: bold; color: #eef2e8; }
+.version-list { background: transparent; }
+.version-list row { background: #1b2615; padding: 10px; border-radius: 6px; margin: 2px 0; }
+.version-list row:hover { background: #283820; }
+.version-list row:selected { background: #29421c; color: #eef2e8; }
+.version-row-name { font-size: 12px; font-weight: bold; color: #eef2e8; }
+.version-row-source { font-size: 11px; color: #bac4b2; }
+.version-selected { color: #98d75b; }
 """
 
 FILTER_KINDS = ["All mods", "In loadout", "Favourites", "Maps", "Scripts", "Equipment", "Needs attention"]
@@ -87,6 +99,134 @@ def action(title, callback, image=None, primary=False):
     if primary:
         result.get_style_context().add_class("suggested-action")
     return result
+
+
+class ModVersionPicker(Gtk.MenuButton):
+    """A compact card button with a readable, searchable source-copy chooser."""
+
+    def __init__(self, variants, selected_path, choose):
+        super().__init__()
+        self.get_style_context().add_class("version-picker")
+        self.set_size_request(132, -1)
+        selected = next((variant for variant in variants if variant["path"] == selected_path), None)
+        summary = row(8)
+        values = column(2)
+        for value, style in [(self.version_text(selected), "version-picker-version"),
+                             (Path(selected_path).parent.name if selected_path else "Choose source", "version-picker-folder")]:
+            caption = text(value, style)
+            caption.set_width_chars(12)
+            caption.set_max_width_chars(12)
+            caption.set_ellipsize(Pango.EllipsizeMode.END)
+            values.pack_start(caption, False, False, 0)
+        summary.pack_start(values, True, True, 0)
+        summary.pack_end(icon("pan-down-symbolic", 12), False, False, 0)
+        self.add(summary)
+        self.set_tooltip_text("Choose a version and source folder for this loadout\n" + selected_path)
+        self.get_accessible().set_name("Choose mod version and source folder")
+
+        self.popover = Gtk.Popover.new(self)
+        self.popover.get_style_context().add_class("mod-version-popover")
+        self.set_popover(self.popover)
+        self.body = column(8)
+        self.body.set_border_width(12)
+        self.body.pack_start(text("Choose a mod version", "version-picker-title"), False, False, 0)
+        self.search = Gtk.SearchEntry(placeholder_text="Search versions or source folders…")
+        self.search.set_width_chars(22)
+        self.body.pack_start(self.search, False, False, 0)
+        self.choices = Gtk.ListBox()
+        self.choices.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.choices.set_activate_on_single_click(True)
+        self.choices.get_style_context().add_class("version-list")
+        self.choices.set_filter_func(lambda choice: self.search.get_text().strip().casefold() in choice.search_text)
+
+        ordered = sorted(variants, key=lambda variant: variant["path"].casefold())
+        ordered.sort(key=lambda variant: version_number(variant.get("version", "")) or (), reverse=True)
+        ordered.sort(key=lambda variant: variant["path"] != selected_path)
+        for variant in ordered:
+            choice = Gtk.ListBoxRow()
+            choice.source_path = variant["path"]
+            choice.search_text = (variant.get("version", "") + " " + variant["path"]).casefold()
+            choice.set_tooltip_text(variant["path"])
+            contents = row(10)
+            current = variant["path"] == selected_path
+            marker = icon("emblem-ok-symbolic" if current else "folder-symbolic", 18)
+            if current:
+                marker.get_style_context().add_class("version-selected")
+            contents.pack_start(marker, False, False, 0)
+            details = column(3)
+            version = self.version_text(variant) + ("  ·  Selected" if current else "")
+            details.pack_start(text(version, "version-row-name"), False, False, 0)
+            folder = text(Path(variant["path"]).parent.name, "version-row-source")
+            folder.set_line_wrap(True)
+            folder.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            folder.set_max_width_chars(30)
+            details.pack_start(folder, False, False, 0)
+            contents.pack_start(details, True, True, 0)
+            choice.add(contents)
+            self.choices.add(choice)
+            if current:
+                self.choices.select_row(choice)
+
+        self.scroller = Gtk.ScrolledWindow()
+        self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroller.set_overlay_scrolling(False)
+        self.scroller.add(self.choices)
+        self.body.pack_start(self.scroller, True, True, 0)
+        self.empty = text("No versions match your search.", "version-row-source")
+        self.body.pack_start(self.empty, False, False, 0)
+        self.popover.add(self.body)
+        self.search.connect("search-changed", self._filter)
+        self.search.connect("activate", lambda *_: self._activate_match(selected_path, choose))
+        self.choices.connect("row-activated", lambda _, choice: self._choose(choice, selected_path, choose))
+        self.connect("toggled", self._opened)
+        # Give the popover a bounded layout before GTK first tries to display it.
+        self.body.set_size_request(380, -1)
+        self.scroller.set_min_content_height(200)
+        self.scroller.set_max_content_height(290)
+        self.scroller.set_propagate_natural_height(True)
+        self.body.show_all()
+        self.empty.hide()
+
+    @staticmethod
+    def version_text(variant):
+        return "v" + variant["version"] if variant and variant.get("version") else "Unknown version"
+
+    def _filter(self, *_):
+        self.choices.invalidate_filter()
+        query = self.search.get_text().strip().casefold()
+        self.empty.set_visible(not any(query in choice.search_text for choice in self.choices.get_children()))
+
+    def _opened(self, *_):
+        if not self.get_active():
+            return
+        width, height = 380, 290
+        window = self.get_window()
+        monitor = self.get_display().get_monitor_at_window(window) if window else None
+        if monitor:
+            area = monitor.get_workarea()
+            width = min(width, max(180, area.width - 64))
+            height = min(height, max(100, area.height // 2 - 96))
+        self.body.set_size_request(width, -1)
+        self.scroller.set_min_content_height(min(height, 200))
+        self.scroller.set_max_content_height(height)
+        self.scroller.set_propagate_natural_height(True)
+        self.search.set_text("")
+        self.body.show_all()
+        self._filter()
+        self.scroller.get_vadjustment().set_value(0)
+        self.search.grab_focus()
+
+    def _choose(self, choice, selected_path, choose):
+        self.popover.popdown()
+        self.set_active(False)
+        if choice.source_path != selected_path:
+            choose(choice.source_path)
+
+    def _activate_match(self, selected_path, choose):
+        query = self.search.get_text().strip().casefold()
+        match = next((choice for choice in self.choices.get_children() if query in choice.search_text), None)
+        if match:
+            self._choose(match, selected_path, choose)
 
 
 class ModCard(Gtk.FlowBoxChild):
@@ -148,18 +288,8 @@ class ModCard(Gtk.FlowBoxChild):
         information.pack_start(version, False, False, 0)
         variants = owner.hub.mod_variants.get(name, [])
         if len(variants) > 1:
-            self.source_combo = Gtk.ComboBoxText()
-            self.source_combo.set_size_request(132, -1)
-            self.source_combo.set_tooltip_text("Choose which source-folder copy this loadout uses")
             selected_path = mod["path"] if mod else ""
-            for variant in variants:
-                source = Path(variant["path"])
-                version_text = "v" + variant["version"] if variant["version"] else "Unknown version"
-                self.source_combo.append(variant["path"], f"{version_text} · {source.parent.name}")
-            self.source_combo.set_active_id(selected_path)
-            self.source_combo.connect("changed", lambda combo: owner.choose_mod_version(name, combo.get_active_id()))
-            self.source_combo.set_tooltip_text("Choose the version and source folder for this loadout\n" +
-                                               "\n".join(variant["path"] for variant in variants))
+            self.source_combo = ModVersionPicker(variants, selected_path, lambda path: owner.choose_mod_version(name, path))
             information.pack_start(self.source_combo, False, False, 0)
         self.pin_button = Gtk.ToggleButton(label="Pin version")
         self.pin_signal = self.pin_button.connect("toggled", lambda button: owner.toggle_mod_pin(name, button.get_active()))
@@ -240,7 +370,7 @@ class LibraryBrowser(Gtk.Box):
         launch.set_valign(Gtk.Align.END)
         controls.pack_start(launch, False, False, 0)
         launch_all = action("Launch FS25 normally", owner.launch_all_mods, "media-playback-start-symbolic")
-        launch_all.set_tooltip_text("Apply every installed mod to the selected save, then launch FS25")
+        launch_all.set_tooltip_text("Restore the previous mod-folder setting and launch FS25")
         self.launch_all_button = launch_all
         controls.pack_start(launch_all, False, False, 0)
         self.hero_row.add(controls)

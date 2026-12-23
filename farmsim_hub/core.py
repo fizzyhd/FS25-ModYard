@@ -329,6 +329,9 @@ class Hub:
         """Return the latest applied folder for this profile, even if now disabled."""
         applied_root = (self.data / "applied").resolve()
         last_applied = self.config.get("last_applied") or {}
+        if last_applied.get("mode") == "source-folder":
+            # These are the user's actual source ZIPs, not temporary downloads.
+            return None
         directory = last_applied.get("directory")
         if not directory or last_applied.get("profile", str(self.profile)) != str(self.profile):
             return None
@@ -340,7 +343,7 @@ class Hub:
         return path if path.is_dir() else None
 
     def move_applied_downloads(self, progress=None):
-        """Move new regular ZIPs from ModYard loadout folders into FS25's mod folder."""
+        """Keep downloaded ZIPs in durable storage and leave working loadout links."""
         require_game_closed()
         self.check_profile()
         folder = self.applied_download_directory()
@@ -355,9 +358,6 @@ class Hub:
             if progress:
                 progress(f"Moving in-game mod {index} / {len(candidates)}: {source.name}")
             target = destination / source.name
-            if target.exists():
-                skipped.append(f"{source.name}: a file with this name is already in the main mod folder; kept in the loadout folder")
-                continue
             try:
                 before = source.stat()
                 stamp = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
@@ -373,22 +373,55 @@ class Hub:
                     after = source.stat()
                     if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != stamp:
                         raise HubError("The downloaded file changed while it was being moved")
+                    # Never overwrite a different main-folder/server version. Keep
+                    # conflicting downloads as separately selectable source copies.
+                    if target.exists():
+                        def checksum(path):
+                            digest = hashlib.sha256()
+                            with path.open("rb") as stream:
+                                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                                    digest.update(chunk)
+                            return digest.hexdigest()
+                        digest = checksum(staged)
+                        if checksum(target) != digest:
+                            target = self.data / "downloaded-mods" / ("In-game downloads " + digest[:16]) / source.name
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                        if target.exists() and checksum(target) != digest:
+                            raise HubError("The preserved download changed. Existing files were kept.")
                     require_game_closed()
-                    os.link(staged, target)
+                    created = False
+                    if not target.exists():
+                        # Staging may be on another filesystem from app data.
+                        with tempfile.NamedTemporaryFile(prefix=".modyard-copy-", dir=target.parent) as copy_file:
+                            with staged.open("rb") as stream:
+                                shutil.copyfileobj(stream, copy_file)
+                            copy_file.flush()
+                            os.fsync(copy_file.fileno())
+                            os.link(copy_file.name, target)
+                        created = True
+                    target_before = target.stat()
+                    target_stamp = (target_before.st_dev, target_before.st_ino, target_before.st_size, target_before.st_mtime_ns)
                     try:
                         require_game_closed()
                         after = source.stat()
                         if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != stamp:
                             raise HubError("The downloaded file changed during the move")
+                        target_after = target.stat()
+                        if (target_after.st_dev, target_after.st_ino, target_after.st_size, target_after.st_mtime_ns) != target_stamp:
+                            raise HubError("The destination mod changed during the move")
+                        # Keeping a link avoids breaking active/applied folders or
+                        # saved selections that still point at the downloaded ZIP.
+                        link = folder / (".modyard-link-" + uuid.uuid4().hex)
+                        try:
+                            link.symlink_to(target)
+                            os.replace(link, source)
+                        finally:
+                            link.unlink(missing_ok=True)
                     except BaseException:
-                        target.unlink(missing_ok=True)
+                        if created:
+                            target.unlink(missing_ok=True)
                         raise
-                try:
-                    source.unlink()
-                except OSError as exc:
-                    skipped.append(f"{source.name}: copied to the main mod folder, but the loadout-folder copy could not be removed ({exc})")
-                else:
-                    moved.append(source.name)
+                moved.append(source.name)
             except (HubError, OSError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
                 skipped.append(f"{source.name}: {exc}")
         return {"moved": moved, "skipped": skipped}
@@ -455,6 +488,9 @@ class Hub:
     def mod_directories(self) -> list[Path]:
         dirs = [Path(x).expanduser() for x in self.config["mod_dirs"]]
         dirs.extend([self.main_mod_directory(), self.data / "imports", self.profile / "mods"])
+        downloaded = self.data / "downloaded-mods"
+        if downloaded.is_dir():
+            dirs.extend(path for path in downloaded.iterdir() if path.is_dir())
         active_applied = self.active_applied_directory()
         if active_applied:
             dirs.append(active_applied)
@@ -565,7 +601,9 @@ class Hub:
                         info.get("fingerprint") != fp or not category_cache_valid(info)):
                     info = mod_info(path, game_data)
                 cache[key] = info
-                variants.setdefault(path.name, []).append(info)
+                copies = variants.setdefault(path.name, [])
+                if not any(copy["path"] == key for copy in copies):
+                    copies.append(info)
                 previous = mods.get(path.name)
                 if previous and previous["path"] != key:
                     duplicates.append({"name": path.name, "used": previous["path"], "other": key})
@@ -583,6 +621,7 @@ class Hub:
         """Return a loadout's explicit copy, preferred-folder copy, or default copy."""
         variants = self.mod_variants.get(name, [])
         selected_path = (loadout or {}).get("mod_sources", {}).get(name)
+        selected_path = str(Path(selected_path).expanduser().resolve()) if selected_path else None
         selected = next((mod for mod in variants if mod["path"] == selected_path), None)
         if selected:
             return selected
@@ -875,6 +914,11 @@ class Hub:
 
     def validate_loadout(self, loadout):
         names = set(loadout["mods"])
+        # Files can disappear or be replaced by FS25 while ModYard stays open.
+        # Refresh stale entries before deciding the loadout is broken.
+        if any(mod and (mod.get("error") or not Path(mod["path"]).exists())
+               for mod in (self.mod_for_loadout(name, loadout) for name in names)):
+            self.scan()
         required = self.map_mod(loadout)
         if required and required not in names:
             raise HubError("The save's map mod must stay selected.")
@@ -887,7 +931,11 @@ class Hub:
                   if self.mod_for_loadout(n, loadout)["error"] or
                   not Path(self.mod_for_loadout(n, loadout)["path"]).exists()]
         if broken:
-            raise HubError("Fix or deselect these mods before applying:\n" + "\n".join(sorted(broken)))
+            details = []
+            for name in sorted(broken):
+                mod = self.mod_for_loadout(name, loadout)
+                details.append(f"{name}: {mod['error'] or 'File no longer exists: ' + mod['path']}")
+            raise HubError("Fix or deselect these mods before applying:\n" + "\n".join(details))
         if loadout.get("slot") and not self.save_for(loadout):
             raise HubError("The linked save no longer exists. Refresh the library and choose a different loadout.")
         self._validate_dlcs(loadout)
@@ -961,6 +1009,61 @@ class Hub:
         candidate = str(value or "").replace("\\", "/").rstrip("/").casefold()
         return candidate == applied_root or candidate.startswith(applied_root + "/")
 
+    def active_mod_directory(self):
+        last = self.config.get("last_applied") or {}
+        if last.get("disabled") or last.get("profile", str(self.profile)) != str(self.profile):
+            return None
+        directory = last.get("directory")
+        path = Path(directory).expanduser().resolve() if directory else None
+        return path if path and path.is_dir() else None
+
+    def loadout_mod_directory(self, loadout):
+        """Use the chosen source folder, or one permanent folder per loadout."""
+        preferred = loadout.get("mod_source_folder")
+        if preferred:
+            folder = Path(preferred).expanduser().resolve()
+            if not folder.is_dir():
+                raise HubError(f"The loadout folder is missing: {folder}. Choose an existing folder under Loadouts.")
+            return folder
+        key = hashlib.sha256(str(loadout["id"]).encode()).hexdigest()[:32]
+        return self.data / "applied" / ("loadout-" + key)
+
+    def _matches_active_override(self, value):
+        last = self.config.get("last_applied") or {}
+        if last.get("disabled") or last.get("profile", str(self.profile)) != str(self.profile) or not last.get("directory"):
+            return False
+        try:
+            expected = self.windows_path(Path(last["directory"]))
+        except (OSError, ValueError, HubError):
+            return False
+        normalize = lambda path: str(path).replace("\\", "/").rstrip("/").casefold()
+        return normalize(value) == normalize(expected)
+
+    def _loadout_folder_plan(self, folder, names, loadout):
+        """Only create/change symlinks owned by ModYard; never replace user ZIPs."""
+        recorded = self.config.get("loadout_folder_links", {}).get(str(folder), {})
+        owned = {name: target for name, target in recorded.items()
+                 if valid_mod_name(name) and (folder / name).is_symlink()
+                 and str((folder / name).readlink()) == target}
+        desired = {}
+        for name in names:
+            if not valid_mod_name(name):
+                raise HubError(f"Unsupported mod filename: {name}")
+            source = Path(self.mod_for_loadout(name, loadout)["path"]).resolve()
+            node = folder / name
+            if name in owned:
+                desired[name] = str(source)
+            elif os.path.lexists(node):
+                if node.resolve() != source:
+                    raise HubError(f"{name}: the loadout folder already contains a different source copy. "
+                                   "Choose the copy from this folder in the version picker, or choose another loadout folder. "
+                                   "The existing file was kept.")
+            else:
+                desired[name] = str(source)
+        changes = {name: desired.get(name) for name in owned if owned[name] != desired.get(name)}
+        changes.update({name: target for name, target in desired.items() if name not in owned})
+        return owned, desired, changes
+
     def _career_with_mods(self, save, names, progress=None, dlcs=None, loadout=None):
         root = read_xml((self.profile / f"savegame{save['slot']}/careerSavegame.xml").read_bytes())
         previous = {m.get("modName"): m for m in root.findall("mod")}
@@ -1000,9 +1103,10 @@ class Hub:
     def apply(self, loadout, progress=None):
         require_game_closed()
         self.check_profile()
-        self.saves = list_saves(self.profile)
+        self.scan(progress)
         names = self.validate_loadout(loadout)
-        applied = self.data / "applied" / (uuid.uuid4().hex)
+        applied = self.loadout_mod_directory(loadout)
+        owned, desired, changes = self._loadout_folder_plan(applied, names, loadout)
         windows = self.windows_path(applied)
         settings_path = self.profile / "gameSettings.xml"
         old_settings = settings_path.read_bytes()
@@ -1011,6 +1115,12 @@ class Hub:
         previous_override = None if override is None else {
             "attributes": dict(override.attrib), "text": override.text,
         }
+        last = self.config.get("last_applied") or {}
+        if (override is not None and override.get("active", "false").lower() == "true"
+                and self._matches_active_override(override.get("directory", ""))
+                and "previous_mods_override" in last):
+            # Keep the pre-ModYard setting when switching between loadouts.
+            previous_override = copy.deepcopy(last["previous_mods_override"])
         if override is None:
             override = ET.SubElement(settings_root, "modsDirectoryOverride")
         override.set("active", "true")
@@ -1026,32 +1136,73 @@ class Hub:
         if progress:
             progress("Backing up the complete save…")
         backup_path = self.backup(loadout.get("slot"), f"Before applying {loadout['name']}")
-        applied.mkdir(parents=True)
+        created_folder = not applied.exists()
+        applied.mkdir(parents=True, exist_ok=True)
+        changed = []
+        settings_written = career_written = False
+        old_last = copy.deepcopy(self.config.get("last_applied"))
+        old_registry = copy.deepcopy(self.config.get("loadout_folder_links"))
         try:
-            for name in names:
-                mod = self.mod_for_loadout(name, loadout)
-                (applied / name).symlink_to(mod["path"], target_is_directory=Path(mod["path"]).is_dir())
-            if any(not p.exists() for p in applied.iterdir()):
+            for name, target in changes.items():
+                require_game_closed()
+                node = applied / name
+                if name in owned:
+                    if not node.is_symlink() or str(node.readlink()) != owned[name]:
+                        raise HubError(f"{name} changed while preparing the loadout. Existing files were kept.")
+                    if target is None:
+                        node.unlink()
+                    else:
+                        temporary = applied / (".modyard-link-" + uuid.uuid4().hex)
+                        try:
+                            temporary.symlink_to(target, target_is_directory=Path(target).is_dir())
+                            os.replace(temporary, node)
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                elif target is not None:
+                    node.symlink_to(target, target_is_directory=Path(target).is_dir())
+                changed.append(name)
+            if any(not (applied / name).exists() for name in names):
                 raise HubError("A mod source disappeared while preparing the loadout. Refresh and try again.")
             require_game_closed()
             if settings_path.read_bytes() != old_settings or (career_path and career_path.read_bytes() != old_career):
                 raise HubError("The game files changed. No changes were applied.")
             if career_path:
                 atomic_write(career_path, new_career)
-            try:
-                atomic_write(settings_path, xml_bytes(settings_root))
-            except BaseException:
-                if career_path:
-                    atomic_write(career_path, old_career)
-                raise
+                career_written = True
+            atomic_write(settings_path, xml_bytes(settings_root))
+            settings_written = True
+            self.config["last_applied"] = {"loadout": loadout["id"], "directory": str(applied),
+                                          "mode": "source-folder" if loadout.get("mod_source_folder") else "linked-folder",
+                                          "backup": str(backup_path), "profile": str(self.profile),
+                                          "previous_mods_override": previous_override}
+            self.config.setdefault("loadout_folder_links", {})[str(applied)] = desired
+            self.save_config()
         except BaseException:
-            shutil.rmtree(applied)
+            if settings_written:
+                atomic_write(settings_path, old_settings)
+            if career_written:
+                atomic_write(career_path, old_career)
+            for name in reversed(changed):
+                node = applied / name
+                target = changes[name]
+                # Never remove a regular ZIP written by another process.
+                if target is not None:
+                    if not node.is_symlink() or str(node.readlink()) != target:
+                        continue
+                    node.unlink()
+                if name in owned and not os.path.lexists(node):
+                    node.symlink_to(owned[name])
+            for key, old in [("last_applied", old_last), ("loadout_folder_links", old_registry)]:
+                if old is None:
+                    self.config.pop(key, None)
+                else:
+                    self.config[key] = old
+            if created_folder:
+                try:
+                    applied.rmdir()
+                except OSError:
+                    pass
             raise
-        self.config["last_applied"] = {"loadout": loadout["id"], "directory": str(applied),
-                                        "backup": str(backup_path),
-                                        "profile": str(self.profile),
-                                        "previous_mods_override": previous_override}
-        self.save_config()
         return backup_path
 
     def disable_active_loadout(self):
@@ -1067,18 +1218,9 @@ class Hub:
         if override is None or override.get("active", "false").lower() != "true":
             return None
         current_directory = override.get("directory", "")
-        if not self.is_applied_windows_path(current_directory):
+        is_latest_applied = self._matches_active_override(current_directory)
+        if not is_latest_applied and not self.is_applied_windows_path(current_directory):
             return None
-
-        is_latest_applied = False
-        if directory and last_applied.get("profile", str(self.profile)) == str(self.profile):
-            try:
-                applied = Path(directory).expanduser().resolve()
-                applied.relative_to((self.data / "applied").resolve())
-                is_latest_applied = (current_directory.replace("\\", "/").rstrip("/").casefold() ==
-                                     self.windows_path(applied).replace("\\", "/").rstrip("/").casefold())
-            except (OSError, ValueError, HubError):
-                pass
 
         previous = None
         if is_latest_applied:

@@ -228,7 +228,7 @@ class Window(Gtk.Window):
         def finished(result):
             self.loaded()
             if result["moved"]:
-                self.toast(f"Moved {len(result['moved'])} in-game mod{'s' if len(result['moved']) != 1 else ''} to the FS25 mod folder")
+                self.toast(f"Preserved {len(result['moved'])} in-game mod{'s' if len(result['moved']) != 1 else ''} in the mod library")
             if result["skipped"]:
                 self.notice("\n".join(result["skipped"][:12]), "Some in-game mods were left in the loadout folder")
 
@@ -1062,6 +1062,7 @@ class Window(Gtk.Window):
             if game_running():
                 raise HubError("Close FS25 before applying or launching a loadout.")
             self.hub.validate_loadout(target)
+            folder = self.hub.loadout_mod_directory(target)
         except HubError as exc:
             missing = self.hub.dependency_closure(target["mods"], target)[1]
             if missing and not game_running():
@@ -1070,7 +1071,10 @@ class Window(Gtk.Window):
             self.notice(exc)
             return
         save = self.hub.save_for(target)
-        text = f"Use {len(target['mods'])} mods from “{target['name']}”.\n\n"
+        text = (f"Use {len(target['mods'])} selected mods from “{target['name']}”.\n\n"
+                f"FS25 mod folder: {folder}\n"
+                "Selected mods stored elsewhere are linked into this folder. Existing ZIPs are kept. "
+                "All mods already in this folder remain available in-game.\n\n")
         if save:
             selected = {Path(n).stem for n in target["mods"]}
             removed = [m["title"] for m in save["mods"] if not m["modName"].startswith("pdlc_") and m["modName"] not in selected]
@@ -1114,9 +1118,10 @@ class Window(Gtk.Window):
 
         def finished(result):
             backup, move_result = result
+            self.loaded()
             self.toast("Launch sent to Steam. Backup created." if launch else "Loadout applied. Full backup created.")
             if move_result["moved"]:
-                self.toast(f"Moved {len(move_result['moved'])} in-game mods into the FS25 mod folder before applying.")
+                self.toast(f"Preserved {len(move_result['moved'])} in-game mods in the library before applying.")
             if move_result["skipped"]:
                 self.notice("\n".join(move_result["skipped"][:12]), "Some in-game mods were left in the loadout folder")
             self._render_backups()
@@ -1145,7 +1150,7 @@ class Window(Gtk.Window):
             self.loaded()
             self.toast("FS25 launched normally" + (" · game settings backed up" if backup else ""))
             if move_result["moved"]:
-                self.toast(f"Moved {len(move_result['moved'])} in-game mods into the FS25 mod folder before launching.")
+                self.toast(f"Preserved {len(move_result['moved'])} in-game mods in the library before launching.")
             if move_result["skipped"]:
                 self.notice("\n".join(move_result["skipped"][:12]), "Some in-game mods were left in the loadout folder")
 
@@ -1424,7 +1429,7 @@ class Window(Gtk.Window):
             if preferred:
                 coverage = self.hub.mod_folder_coverage(loadout)
                 found, total = coverage or (0, len(loadout["mods"]))
-                info.pack_start(label(f"Preferred folder is supplying {found} of {total} selected mods; other copies are fallback. Selecting a folder adds its valid mods to this loadout.", "muted", True), False, False, 0)
+                info.pack_start(label(f"FS25 uses this folder directly. It supplies {found} of {total} selected mods; missing selected copies are linked from other folders. Existing ZIPs are kept.", "muted", True), False, False, 0)
                 info.pack_start(button("Add folder mods to loadout", lambda l=loadout: self.add_loadout_folder_mods(l)), False, False, 0)
             info.pack_start(button("Choose folder…", lambda l=loadout: self.choose_loadout_mod_folder(l)), False, False, 0)
             row.pack_start(info, False, False, 0)
@@ -1897,12 +1902,12 @@ class Window(Gtk.Window):
         for child in self.sources_list.get_children():
             self.sources_list.remove(child)
         sources = self.hub.mod_directories()
-        active_applied = self.hub.active_applied_directory()
+        active_applied = self.hub.active_mod_directory()
         if sources:
             for source in sources:
                 row = box(False, 8, 8)
                 row.get_style_context().add_class("detail")
-                path = label(("Active loadout · in-game downloads\n" if source == active_applied else "") + str(source), wrap=True)
+                path = label(("Active loadout folder\n" if source == active_applied else "") + str(source), wrap=True)
                 path.set_selectable(True)
                 row.pack_start(path, True, True, 0)
                 if source != active_applied:
